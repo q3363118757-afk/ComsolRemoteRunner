@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ComsolRemoteRunner/internal/config"
@@ -124,12 +125,17 @@ type PreSubmitStatus struct {
 	Warnings       []string `json:"warnings"`
 }
 
-// progressReader wraps an io.Reader with context cancellation and throttled progress callbacks,
-// enabling pkg/sftp's File.ReadFrom 64-worker concurrent write pipeline.
+// progressReader wraps an io.Reader with context cancellation, remaining size hint,
+// and throttled progress callbacks for pkg/sftp's File.ReadFrom 64-worker concurrent write pipeline.
 type progressReader struct {
-	ctx        context.Context
-	r          io.Reader
-	onBytes    func(n int64)
+	ctx       context.Context
+	r         io.Reader
+	remaining int64
+	onBytes   func(n int64)
+}
+
+func (pr *progressReader) Size() int64 {
+	return pr.remaining
 }
 
 func (pr *progressReader) Read(p []byte) (int, error) {
@@ -342,6 +348,16 @@ func buildSSHConfig(p config.ServerProfile) (*ssh.ClientConfig, error) {
 	}
 
 	return &ssh.ClientConfig{
+		Config: ssh.Config{
+			// Prefer AES-NI hardware-accelerated GCM ciphers for maximum Gigabit LAN SFTP speed
+			Ciphers: []string{
+				"aes128-gcm@openssh.com",
+				"aes256-gcm@openssh.com",
+				"chacha20-poly1305@openssh.com",
+				"aes128-ctr",
+				"aes256-ctr",
+			},
+		},
 		User:            strings.TrimSpace(p.Username),
 		Auth:            auths,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Lab internal workstation
@@ -408,8 +424,10 @@ func (m *Manager) NewSFTPClient() (*sftp.Client, error) {
 		return nil, err
 	}
 	return sftp.NewClient(cl,
-		sftp.MaxPacketUnchecked(32768),
+		sftp.MaxPacketUnchecked(128*1024),
 		sftp.MaxConcurrentRequestsPerFile(64),
+		sftp.UseConcurrentReads(true),
+		sftp.UseConcurrentWrites(true),
 	)
 }
 
@@ -583,7 +601,8 @@ func (m *Manager) UploadFileResumable(
 		}
 	}
 
-	transferred := resumeOffset
+	var transferred atomic.Int64
+	transferred.Store(resumeOffset)
 	startTime := time.Now()
 	lastEmit := time.Time{}
 	fileName := filepath.Base(localPath)
@@ -597,24 +616,25 @@ func (m *Manager) UploadFileResumable(
 			return
 		}
 		lastEmit = now
+		cur := transferred.Load()
 		elapsed := now.Sub(startTime).Seconds()
 		speed := 0.0
 		if elapsed > 0.05 {
-			speed = float64(transferred-resumeOffset) / elapsed
+			speed = float64(cur-resumeOffset) / elapsed
 		}
 		eta := 0.0
-		if speed > 0 && totalSize > transferred {
-			eta = float64(totalSize-transferred) / speed
+		if speed > 0 && totalSize > cur {
+			eta = float64(totalSize-cur) / speed
 		}
 		pct := 100.0
 		if totalSize > 0 {
-			pct = float64(transferred) * 100.0 / float64(totalSize)
+			pct = float64(cur) * 100.0 / float64(totalSize)
 		}
 		onProgress(TransferProgress{
 			JobID:       jobID,
 			Direction:   "upload",
 			FileName:    fileName,
-			Transferred: transferred,
+			Transferred: cur,
 			Total:       totalSize,
 			Percent:     pct,
 			SpeedBps:    speed,
@@ -626,15 +646,23 @@ func (m *Manager) UploadFileResumable(
 	emit(true)
 
 	// Use pkg/sftp dst.ReadFrom to engage its 64-worker concurrent write pipeline over SSH port 22.
+	var emitMu sync.Mutex
 	pr := &progressReader{
-		ctx: ctx,
-		r:   src,
+		ctx:       ctx,
+		r:         src,
+		remaining: totalSize - resumeOffset,
 		onBytes: func(n int64) {
-			transferred += n
+			transferred.Add(n)
+			emitMu.Lock()
 			emit(false)
+			emitMu.Unlock()
 		},
 	}
 	if _, err := dst.ReadFrom(pr); err != nil {
+		// With UseConcurrentWrites, truncate to the guaranteed contiguous offset before closing
+		if safeOff, serr := dst.Seek(0, io.SeekCurrent); serr == nil && safeOff >= resumeOffset {
+			_ = dst.Truncate(safeOff)
+		}
 		_ = dst.Close()
 		if ctx.Err() != nil {
 			return ctx.Err()

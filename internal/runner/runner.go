@@ -885,15 +885,17 @@ func (r *Runner) ReadLogChunk(ctx context.Context, jobID string, offset int64) (
 		return nil, err
 	}
 
+	const logChunkBytes = 512 * 1024
+
 	// Prefer remote SFTP incremental read when connected and not yet cleaned
 	if r.sshMgr.IsConnected() && !job.CleanedRemote && job.RemoteJobDir != "" {
-		chunk, err := r.sshMgr.ReadFileOffset(ctx, job.RemoteJobDir+`\logs\solve.log`, offset, 128*1024)
+		chunk, err := r.sshMgr.ReadFileOffset(ctx, job.RemoteJobDir+`\logs\solve.log`, offset, logChunkBytes)
 		if err == nil && chunk.Exists {
 			return chunk, nil
 		}
 		// Fallback to stderr.log if solve.log hasn't been created yet
 		if err == nil && !chunk.Exists {
-			if errChunk, err2 := r.sshMgr.ReadFileOffset(ctx, job.RemoteJobDir+`\logs\stderr.log`, offset, 128*1024); err2 == nil && errChunk.Exists {
+			if errChunk, err2 := r.sshMgr.ReadFileOffset(ctx, job.RemoteJobDir+`\logs\stderr.log`, offset, logChunkBytes); err2 == nil && errChunk.Exists {
 				return errChunk, nil
 			}
 		}
@@ -901,7 +903,7 @@ func (r *Runner) ReadLogChunk(ctx context.Context, jobID string, offset int64) (
 
 	// Local fallback (always works for archived / offline history!)
 	localLog := filepath.Join(job.LocalJobDir, "logs", "solve.log")
-	return readLocalFileOffset(localLog, offset, 128*1024)
+	return readLocalFileOffset(localLog, offset, logChunkBytes)
 }
 
 func readLocalFileOffset(path string, offset int64, maxBytes int) (*sshclient.LogChunk, error) {

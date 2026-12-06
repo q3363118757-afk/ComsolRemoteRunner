@@ -22,9 +22,9 @@ const SERIES_COLORS: Record<string, string> = {
 };
 
 const FALLBACK_PALETTE = ['#2563eb', '#10b981', '#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899'];
+const MAX_BUCKETS = 360; // <= 720 SVG vertices per curve (min+max per bucket)
 
 function getColor(key: string, idx: number, allKeys: string[]): string {
-  // If ResEst is the primary (no SolEst), use crisp cobalt blue for ResEst
   if (key === 'ResEst' && !allKeys.includes('SolEst')) return '#2563eb';
   return SERIES_COLORS[key] || FALLBACK_PALETTE[idx % FALLBACK_PALETTE.length];
 }
@@ -35,13 +35,118 @@ function formatSci(val: number): string {
   return val.toExponential(2);
 }
 
-export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRunning, tall = false }) => {
+interface SeriesRenderPath {
+  key: string;
+  color: string;
+  d: string;
+  lastX: number;
+  lastY: number;
+  rawDots: { x: number; y: number; i: number }[] | null;
+}
+
+/**
+ * Min-Max pixel-bucket envelope downsampling:
+ * Preserves 100% of every convergence spike, retry jump, and local minimum
+ * while capping SVG polyline vertices to <= 2 * MAX_BUCKETS (~720) even for 100k+ steps.
+ */
+function buildSeriesPath(
+  points: ConvergencePoint[],
+  key: string,
+  color: string,
+  xOf: (idx: number) => number,
+  yOf: (val: number) => number,
+): SeriesRenderPath | null {
+  const n = points.length;
+  if (n === 0) return null;
+
+  // Small / medium dataset: exact vertices directly
+  if (n <= MAX_BUCKETS * 2) {
+    const parts: string[] = [];
+    const dots: { x: number; y: number; i: number }[] | null = n <= 40 ? [] : null;
+    let lastX = 0;
+    let lastY = 0;
+    let hasAny = false;
+
+    for (let i = 0; i < n; i++) {
+      const val = points[i].values[key];
+      if (val && val > 0) {
+        const x = xOf(i);
+        const y = yOf(val);
+        parts.push(`${hasAny ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`);
+        if (dots) dots.push({ x, y, i });
+        lastX = x;
+        lastY = y;
+        hasAny = true;
+      }
+    }
+    if (!hasAny) return null;
+    return { key, color, d: parts.join(' '), lastX, lastY, rawDots: dots };
+  }
+
+  // Large dataset (e.g. 25,630+ steps): Min-Max envelope per horizontal bucket
+  const parts: string[] = [];
+  const bucketSize = n / MAX_BUCKETS;
+  let lastX = 0;
+  let lastY = 0;
+  let hasAny = false;
+
+  const pushPt = (idx: number, val: number) => {
+    const x = xOf(idx);
+    const y = yOf(val);
+    parts.push(`${hasAny ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`);
+    lastX = x;
+    lastY = y;
+    hasAny = true;
+  };
+
+  for (let b = 0; b < MAX_BUCKETS; b++) {
+    const start = Math.floor(b * bucketSize);
+    const end = Math.min(n, Math.floor((b + 1) * bucketSize));
+    let minIdx = -1;
+    let maxIdx = -1;
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+
+    for (let i = start; i < end; i++) {
+      const val = points[i].values[key];
+      if (val && val > 0) {
+        if (val < minVal) {
+          minVal = val;
+          minIdx = i;
+        }
+        if (val > maxVal) {
+          maxVal = val;
+          maxIdx = i;
+        }
+      }
+    }
+
+    if (minIdx === -1) continue;
+    if (minIdx === maxIdx) {
+      pushPt(minIdx, minVal);
+    } else if (minIdx < maxIdx) {
+      pushPt(minIdx, minVal);
+      pushPt(maxIdx, maxVal);
+    } else {
+      pushPt(maxIdx, maxVal);
+      pushPt(minIdx, minVal);
+    }
+  }
+
+  if (!hasAny) return null;
+  return { key, color, d: parts.join(' '), lastX, lastY, rawDots: null };
+}
+
+export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({
+  parsed,
+  isRunning,
+  tall = false,
+}) => {
   const [selectedStudyIdx, setSelectedStudyIdx] = useState<number>(parsed.activeStudyIdx);
   const [selectedSweep, setSelectedSweep] = useState<number | 'all'>('all');
   const [hiddenSeries, setHiddenSeries] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  // Auto-follow the latest active study while running
   useEffect(() => {
     if (isRunning || selectedStudyIdx >= parsed.studies.length) {
       setSelectedStudyIdx(parsed.activeStudyIdx);
@@ -50,21 +155,26 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
   }, [parsed.activeStudyIdx, parsed.studies.length, isRunning]);
 
   const study: StudyLogMetrics | undefined = parsed.studies[selectedStudyIdx] || parsed.studies[0];
+  const rev = parsed.revision;
 
   const visiblePoints: ConvergencePoint[] = useMemo(() => {
     if (!study) return [];
     if (selectedSweep === 'all') return study.points;
+    const sw = study.sweeps.find((s) => s.index === selectedSweep);
+    if (sw && sw.endPointIdx >= sw.startPointIdx && sw.startPointIdx < study.points.length) {
+      return study.points.slice(sw.startPointIdx, sw.endPointIdx + 1);
+    }
     return study.points.filter((p) => p.sweepIndex === selectedSweep);
-  }, [study, selectedSweep]);
+  }, [study, selectedSweep, rev]);
 
   const activeKeys = useMemo(() => {
     if (!study) return [];
     const visible = study.seriesKeys.filter((k) => !hiddenSeries[k]);
     return visible.length > 0 ? visible : study.seriesKeys.slice(0, 1);
-  }, [study, hiddenSeries]);
+  }, [study, hiddenSeries, rev]);
 
-  // Compute Log10 Y-axis bounds across visible points and active series
-  const chartGeom = useMemo(() => {
+  // Compute Log10 bounds & pre-built downsampled SVG paths (memoized cleanly, NEVER recomputed on hover!)
+  const chartData = useMemo(() => {
     const W = 680;
     const H = tall ? 380 : 300;
     const padL = 56;
@@ -73,13 +183,15 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
     const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
+    const n = visiblePoints.length;
 
     let minLog = Infinity;
     let maxLog = -Infinity;
 
-    for (const pt of visiblePoints) {
-      for (const k of activeKeys) {
-        const v = pt.values[k];
+    for (let i = 0; i < n; i++) {
+      const vals = visiblePoints[i].values;
+      for (let k = 0; k < activeKeys.length; k++) {
+        const v = vals[activeKeys[k]];
         if (v && v > 0) {
           const lg = Math.log10(v);
           if (lg < minLog) minLog = lg;
@@ -100,18 +212,16 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
       }
     }
 
-    // Generate clean integer-decade Y ticks (4-6 ticks)
     const span = Math.max(1, maxLog - minLog);
     const stepExp = Math.max(1, Math.ceil(span / 5));
     const yTicks: number[] = [];
-    const firstExp = Math.ceil(minLog);
-    for (let e = firstExp; e <= Math.floor(maxLog); e += stepExp) {
+    for (let e = Math.ceil(minLog); e <= Math.floor(maxLog); e += stepExp) {
       yTicks.push(e);
     }
 
     const xOf = (idx: number) => {
-      if (visiblePoints.length <= 1) return padL + plotW / 2;
-      return padL + (idx / (visiblePoints.length - 1)) * plotW;
+      if (n <= 1) return padL + plotW / 2;
+      return padL + (idx / (n - 1)) * plotW;
     };
 
     const yOf = (val: number) => {
@@ -120,24 +230,83 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
       return padT + (1 - norm) * plotH;
     };
 
-    return { W, H, padL, padR, padT, padB, plotW, plotH, minLog, maxLog, yTicks, xOf, yOf };
-  }, [visiblePoints, activeKeys, tall]);
+    const paths: SeriesRenderPath[] = [];
+    if (study) {
+      for (let i = 0; i < activeKeys.length; i++) {
+        const key = activeKeys[i];
+        const sIdx = study.seriesKeys.indexOf(key);
+        const color = getColor(key, sIdx, study.seriesKeys);
+        const built = buildSeriesPath(visiblePoints, key, color, xOf, yOf);
+        if (built) paths.push(built);
+      }
+    }
+
+    // O(1) Sweep dividers directly from startPointIdx (capped to 60 lines to keep SVG crisp)
+    const sweepDividers: { index: number; x: number; showLabel: boolean }[] = [];
+    if (study && selectedSweep === 'all' && study.sweeps.length > 1 && n > 1) {
+      const sweeps = study.sweeps.slice(1);
+      const step = Math.max(1, Math.ceil(sweeps.length / 60));
+      const labelStep = Math.max(1, Math.ceil(sweeps.length / 12));
+      for (let i = 0; i < sweeps.length; i += step) {
+        const sw = sweeps[i];
+        if (sw.startPointIdx > 0 && sw.startPointIdx < n) {
+          sweepDividers.push({
+            index: sw.index,
+            x: xOf(sw.startPointIdx),
+            showLabel: i % labelStep === 0,
+          });
+        }
+      }
+    }
+
+    return {
+      W,
+      H,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      plotH,
+      yTicks,
+      xOf,
+      yOf,
+      paths,
+      sweepDividers,
+      downsampled: n > MAX_BUCKETS * 2,
+    };
+  }, [visiblePoints, activeKeys, tall, study, selectedSweep, rev]);
 
   if (!study) {
     return (
       <div className="conv-panel empty">
-        <span>等待 COMSOL 输出求解进度与收敛表...</span>
+        <span>等待求解进度与收敛表...</span>
       </div>
     );
   }
 
-  const hasMultiSweeps = study.sweeps.length > 1 || (study.sweeps.length === 1 && study.sweeps[0].label !== '常规求解');
+  const hasMultiSweeps =
+    study.sweeps.length > 1 || (study.sweeps.length === 1 && study.sweeps[0].label !== '常规求解');
   const latestSweep = study.sweeps[study.sweeps.length - 1];
   const latestPoint = visiblePoints[visiblePoints.length - 1];
-  const hoveredPoint = hoverIdx !== null && visiblePoints[hoverIdx] ? visiblePoints[hoverIdx] : null;
+  const safeHoverIdx =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visiblePoints.length ? hoverIdx : null;
+  const hoveredPoint = safeHoverIdx !== null ? visiblePoints[safeHoverIdx] : null;
 
   const toggleSeries = (k: string) => {
     setHiddenSeries((prev) => ({ ...prev, [k]: !prev[k] }));
+  };
+
+  const handlePointerMove = (e: React.MouseEvent<SVGRectElement>) => {
+    const n = visiblePoints.length;
+    if (n === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const idx = Math.round(ratio * (n - 1));
+    if (idx !== hoverIdx) {
+      setHoverIdx(idx);
+    }
   };
 
   return (
@@ -170,7 +339,10 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
             <span className="badge slate">{study.dofs.toLocaleString()} 自由度</span>
           )}
           {study.peakPhysMemGb > 0 && (
-            <span className="badge blue" title={`当前物理内存 ${study.physMemGb.toFixed(2)} GB / 虚拟内存峰值 ${study.peakVirtMemGb.toFixed(2)} GB`}>
+            <span
+              className="badge blue"
+              title={`当前物理内存 ${study.physMemGb.toFixed(2)} GB / 虚拟内存峰值 ${study.peakVirtMemGb.toFixed(2)} GB`}
+            >
               内存 {study.physMemGb.toFixed(1)} / 峰 {study.peakPhysMemGb.toFixed(1)} GB
             </span>
           )}
@@ -178,7 +350,7 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
         </div>
       </div>
 
-      {/* Row 2: Progress Bar & Auxiliary Sweep Status */}
+      {/* Row 2: Progress Bar */}
       <div className="conv-progress-row">
         <div className="conv-progress-meta tabular">
           <span>
@@ -205,7 +377,7 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
         <div className="conv-sweep-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span className="badge amber">
-              辅助 / 参数扫描 ·{' '}
+              参数扫描 ·{' '}
               {latestSweep.total
                 ? `第 ${latestSweep.index}/${latestSweep.total} 步`
                 : `共 ${study.sweeps.length} 步`}
@@ -224,7 +396,7 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
               }}
             >
               <option value="all">全部扫描步 ({study.sweeps.length})</option>
-              {study.sweeps.map((sw) => (
+              {study.sweeps.slice(0, 500).map((sw) => (
                 <option key={sw.index} value={sw.index}>
                   #{sw.index} {sw.label}
                 </option>
@@ -234,11 +406,16 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
         </div>
       )}
 
-      {/* Row 3: Interactive Log10 Convergence Chart */}
+      {/* Row 3: Interactive Log10 Convergence Chart (O(1) DOM Hover + Min-Max Envelope) */}
       <div className="conv-chart-box">
         <div className="conv-legend">
-          <span className="conv-chart-title">
+          <span className="conv-chart-title tabular">
             {study.kind === 'transient' ? '瞬态收敛图（log₁₀ 1/Stepsize）' : '迭代收敛图（log₁₀ 误差估计）'}
+            {chartData.downsampled && (
+              <span style={{ marginLeft: 8, fontWeight: 400, color: 'var(--text-muted)' }}>
+                {visiblePoints.length.toLocaleString()} 步 · 保峰谷渲染
+              </span>
+            )}
           </span>
           <div className="conv-legend-pills">
             {study.seriesKeys.map((k, idx) => {
@@ -260,29 +437,27 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
         </div>
 
         {visiblePoints.length === 0 ? (
-          <div className="conv-chart-empty">
-            等待迭代求解数据...
-          </div>
+          <div className="conv-chart-empty">等待迭代求解数据...</div>
         ) : (
           <div style={{ position: 'relative' }}>
             <svg
-              viewBox={`0 0 ${chartGeom.W} ${chartGeom.H}`}
+              viewBox={`0 0 ${chartData.W} ${chartData.H}`}
               className="conv-svg"
               onMouseLeave={() => setHoverIdx(null)}
             >
               {/* Horizontal Decade Gridlines & Y Labels */}
-              {chartGeom.yTicks.map((exp) => {
-                const y = chartGeom.yOf(Math.pow(10, exp));
+              {chartData.yTicks.map((exp) => {
+                const y = chartData.yOf(Math.pow(10, exp));
                 return (
                   <g key={exp}>
                     <line
-                      x1={chartGeom.padL}
-                      x2={chartGeom.W - chartGeom.padR}
+                      x1={chartData.padL}
+                      x2={chartData.W - chartData.padR}
                       y1={y}
                       y2={y}
                       className="conv-grid-line"
                     />
-                    <text x={chartGeom.padL - 8} y={y + 3.5} textAnchor="end" className="conv-axis-text">
+                    <text x={chartData.padL - 8} y={y + 3.5} textAnchor="end" className="conv-axis-text">
                       1e{exp >= 0 ? `+${exp}` : exp}
                     </text>
                   </g>
@@ -290,65 +465,78 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
               })}
 
               {/* Vertical Dashed Dividers Between Auxiliary Sweep Steps */}
-              {selectedSweep === 'all' &&
-                study.sweeps.slice(1).map((sw) => {
-                  const idx = visiblePoints.findIndex((p) => p.sweepIndex === sw.index);
-                  if (idx <= 0) return null;
-                  const x = chartGeom.xOf(idx);
-                  return (
-                    <g key={sw.index}>
-                      <line
-                        x1={x}
-                        x2={x}
-                        y1={chartGeom.padT}
-                        y2={chartGeom.H - chartGeom.padB}
-                        className="conv-sweep-divider"
+              {chartData.sweepDividers.map((div) => (
+                <g key={div.index}>
+                  <line
+                    x1={div.x}
+                    x2={div.x}
+                    y1={chartData.padT}
+                    y2={chartData.H - chartData.padB}
+                    className="conv-sweep-divider"
+                  />
+                  {div.showLabel && (
+                    <text x={div.x + 4} y={chartData.padT + 10} className="conv-sweep-tag">
+                      #{div.index}
+                    </text>
+                  )}
+                </g>
+              ))}
+
+              {/* Memoized Convergence Polylines */}
+              {chartData.paths.map((sp) => (
+                <g key={sp.key}>
+                  <path
+                    d={sp.d}
+                    fill="none"
+                    stroke={sp.color}
+                    strokeWidth={chartData.downsampled ? 1.5 : 2.0}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  {sp.rawDots &&
+                    sp.rawDots.map((c) => (
+                      <circle key={c.i} cx={c.x} cy={c.y} r={2.5} fill={sp.color} />
+                    ))}
+                  <circle
+                    cx={sp.lastX}
+                    cy={sp.lastY}
+                    r={3.8}
+                    fill={sp.color}
+                    stroke="var(--bg-surface)"
+                    strokeWidth={1.5}
+                  />
+                </g>
+              ))}
+
+              {/* Hover Crosshair & Active Hover Dots (only <= 4 circles!) */}
+              {safeHoverIdx !== null && hoveredPoint && (
+                <g style={{ pointerEvents: 'none' }}>
+                  <line
+                    x1={chartData.xOf(safeHoverIdx)}
+                    x2={chartData.xOf(safeHoverIdx)}
+                    y1={chartData.padT}
+                    y2={chartData.H - chartData.padB}
+                    className="conv-crosshair"
+                  />
+                  {chartData.paths.map((sp) => {
+                    const v = hoveredPoint.values[sp.key];
+                    if (!v || v <= 0) return null;
+                    return (
+                      <circle
+                        key={sp.key}
+                        cx={chartData.xOf(safeHoverIdx)}
+                        cy={chartData.yOf(v)}
+                        r={4.2}
+                        fill={sp.color}
+                        stroke="var(--bg-surface)"
+                        strokeWidth={1.5}
                       />
-                      <text x={x + 4} y={chartGeom.padT + 10} className="conv-sweep-tag">
-                        #{sw.index}
-                      </text>
-                    </g>
-                  );
-                })}
-
-              {/* Convergence Polylines & Dots */}
-              {activeKeys.map((key) => {
-                const sIdx = study.seriesKeys.indexOf(key);
-                const color = getColor(key, sIdx, study.seriesKeys);
-                const coords: { x: number; y: number; i: number }[] = [];
-                visiblePoints.forEach((pt, i) => {
-                  const val = pt.values[key];
-                  if (val && val > 0) {
-                    coords.push({ x: chartGeom.xOf(i), y: chartGeom.yOf(val), i });
-                  }
-                });
-                if (coords.length === 0) return null;
-                const d = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
-                const last = coords[coords.length - 1];
-                return (
-                  <g key={key}>
-                    <path d={d} fill="none" stroke={color} strokeWidth={2.1} strokeLinecap="round" strokeLinejoin="round" />
-                    {coords.length <= 40 &&
-                      coords.map((c) => (
-                        <circle key={c.i} cx={c.x} cy={c.y} r={hoverIdx === c.i ? 4.5 : 2.6} fill={color} />
-                      ))}
-                    <circle cx={last.x} cy={last.y} r={4} fill={color} stroke="var(--bg-surface)" strokeWidth={1.5} />
-                  </g>
-                );
-              })}
-
-              {/* Hover Crosshair */}
-              {hoverIdx !== null && visiblePoints[hoverIdx] && (
-                <line
-                  x1={chartGeom.xOf(hoverIdx)}
-                  x2={chartGeom.xOf(hoverIdx)}
-                  y1={chartGeom.padT}
-                  y2={chartGeom.H - chartGeom.padB}
-                  className="conv-crosshair"
-                />
+                    );
+                  })}
+                </g>
               )}
 
-              {/* X-Axis Labels (start, middle, end) */}
+              {/* X-Axis Labels */}
               {visiblePoints.length > 0 &&
                 Array.from(
                   new Set([
@@ -359,8 +547,8 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
                 ).map((idx) => (
                   <text
                     key={idx}
-                    x={chartGeom.xOf(idx)}
-                    y={chartGeom.H - 7}
+                    x={chartData.xOf(idx)}
+                    y={chartData.H - 7}
                     textAnchor="middle"
                     className="conv-axis-text"
                   >
@@ -370,25 +558,19 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
                   </text>
                 ))}
 
-              {/* Invisible Interactive Hit Columns */}
-              {visiblePoints.map((pt, i) => {
-                const x = chartGeom.xOf(i);
-                const colW = visiblePoints.length > 1 ? chartGeom.plotW / (visiblePoints.length - 1) : chartGeom.plotW;
-                return (
-                  <rect
-                    key={pt.seq}
-                    x={Math.max(chartGeom.padL, x - colW / 2)}
-                    y={chartGeom.padT}
-                    width={Math.max(12, colW)}
-                    height={chartGeom.plotH}
-                    fill="transparent"
-                    onMouseEnter={() => setHoverIdx(i)}
-                  />
-                );
-              })}
+              {/* SINGLE O(1) Interactive Hit Overlay (replaces 25,630+ <rect> nodes!) */}
+              <rect
+                x={chartData.padL}
+                y={chartData.padT}
+                width={chartData.plotW}
+                height={chartData.plotH}
+                fill="transparent"
+                style={{ cursor: 'crosshair' }}
+                onMouseMove={handlePointerMove}
+              />
             </svg>
 
-            {/* Hover Readout Bar (never clips outside drawer) */}
+            {/* Hover Readout Bar */}
             <div className="conv-readout mono tabular">
               {hoveredPoint ? (
                 <>
@@ -415,8 +597,8 @@ export const ConvergencePanel: React.FC<ConvergencePanelProps> = ({ parsed, isRu
               ) : latestPoint ? (
                 <>
                   <span>
-                    最新 {study.kind === 'transient' ? `Step ${latestPoint.iter}` : `Iter ${latestPoint.iter}`}
-                    （共 {visiblePoints.length} 点，悬停曲线查看详情）：
+                    最新 {study.kind === 'transient' ? `Step ${latestPoint.iter}` : `Iter ${latestPoint.iter}`}（共{' '}
+                    {visiblePoints.length.toLocaleString()} 点）：
                   </span>
                   {activeKeys.map((k) => {
                     const v = latestPoint.values[k];
