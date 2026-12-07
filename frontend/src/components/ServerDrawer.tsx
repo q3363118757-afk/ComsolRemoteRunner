@@ -6,7 +6,16 @@ import {
   SaveConfig,
   TestAndConnect,
 } from '../../wailsjs/go/main/App';
-import { IconCheck, IconFolder, IconPlus, IconRefresh, IconTrash, IconX } from './Icons';
+import {
+  IconCheck,
+  IconEye,
+  IconEyeOff,
+  IconFolder,
+  IconPlus,
+  IconRefresh,
+  IconTrash,
+  IconX,
+} from './Icons';
 
 interface ServerDrawerProps {
   open: boolean;
@@ -55,11 +64,15 @@ export const ServerDrawer: React.FC<ServerDrawerProps> = ({
   const [draft, setDraft] = useState<config.AppConfig>(() => normalizeDraft(appConfig));
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showPassphrase, setShowPassphrase] = useState(false);
 
   useEffect(() => {
     setDraft(normalizeDraft(appConfig));
     if (open) {
       setTestError('');
+      setShowPassword(false);
+      setShowPassphrase(false);
     }
   }, [open, appConfig]);
 
@@ -248,14 +261,30 @@ export const ServerDrawer: React.FC<ServerDrawerProps> = ({
 
             {profile.authMethod === 'password' ? (
               <div className="form-field full">
-                <label className="form-label">SSH 登录密码</label>
-                <input
-                  type="password"
-                  className="input"
-                  value={profile.password}
-                  onChange={(e) => updateProfile({ password: e.target.value })}
-                  placeholder="输入工作站登录密码（本机加密保存）"
-                />
+                <label className="form-label">
+                  <span>SSH 登录密码</span>
+                  {profile.password.length > 0 && (
+                    <span className="form-hint tabular">{profile.password.length} 位</span>
+                  )}
+                </label>
+                <div className="input-group">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    className="input"
+                    value={profile.password}
+                    onChange={(e) => updateProfile({ password: e.target.value })}
+                    placeholder="输入工作站登录密码"
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 35, height: 35 }}
+                    title={showPassword ? '隐藏密码' : '显示密码'}
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -276,12 +305,23 @@ export const ServerDrawer: React.FC<ServerDrawerProps> = ({
                 </div>
                 <div className="form-field full">
                   <label className="form-label">私钥口令（无口令可留空）</label>
-                  <input
-                    type="password"
-                    className="input"
-                    value={profile.passphrase}
-                    onChange={(e) => updateProfile({ passphrase: e.target.value })}
-                  />
+                  <div className="input-group">
+                    <input
+                      type={showPassphrase ? 'text' : 'password'}
+                      className="input"
+                      value={profile.passphrase}
+                      onChange={(e) => updateProfile({ passphrase: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 35, height: 35 }}
+                      title={showPassphrase ? '隐藏口令' : '显示口令'}
+                      onClick={() => setShowPassphrase((v) => !v)}
+                    >
+                      {showPassphrase ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                    </button>
+                  </div>
                 </div>
               </>
             )}

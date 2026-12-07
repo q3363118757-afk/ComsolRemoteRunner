@@ -198,14 +198,17 @@ func (m *Manager) Connect(ctx context.Context, profile config.ServerProfile) err
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("无法连接到工作站 %s: %w", addr, err)
+		return formatDialError(addr, err)
 	}
 
+	// Enforce a bounded handshake deadline so a frozen sshd banner never hangs indefinitely
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("SSH 认证失败（请检查用户名、密码或私钥）: %w", err)
+		return formatSSHHandshakeError(addr, err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(c, chans, reqs)
 
 	stopKeep := make(chan struct{})
@@ -329,13 +332,6 @@ func buildSSHConfig(p config.ServerProfile) (*ssh.ClientConfig, error) {
 
 	if p.Password != "" {
 		auths = append(auths, ssh.Password(p.Password))
-		auths = append(auths, ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
-			answers := make([]string, len(questions))
-			for i := range questions {
-				answers[i] = p.Password
-			}
-			return answers, nil
-		}))
 	}
 
 	if len(auths) == 0 {
@@ -363,6 +359,45 @@ func buildSSHConfig(p config.ServerProfile) (*ssh.ClientConfig, error) {
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Lab internal workstation
 		Timeout:         timeout,
 	}, nil
+}
+
+// formatDialError translates low-level TCP/DNS errors into clear actionable Chinese diagnostics.
+func formatDialError(addr string, err error) error {
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "refused") || strings.Contains(low, "actively refused"):
+		return fmt.Errorf("工作站 %s 网络可达，但 22 端口拒绝连接：请确认工作站已启动 OpenSSH (sshd) 服务且防火墙未拦截", addr)
+	case strings.Contains(low, "no such host") || strings.Contains(low, "lookup"):
+		return fmt.Errorf("无法解析服务器地址 %s：请检查 IP 或主机名是否拼写正确", addr)
+	case strings.Contains(low, "unreachable") || strings.Contains(low, "no route"):
+		return fmt.Errorf("无法路由到工作站 %s：请确认已接入实验室局域网或校园 VPN，且服务器 IP 未变更", addr)
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded"):
+		return fmt.Errorf("连接工作站 %s 超时：可能工作站已关机/休眠、IP 地址已变更，或当前未连接校园内网/VPN", addr)
+	default:
+		return fmt.Errorf("无法连接到工作站 %s：%v", addr, err)
+	}
+}
+
+// formatSSHHandshakeError distinguishes wrong credentials from a wedged/frozen sshd banner exchange.
+func formatSSHHandshakeError(addr string, err error) error {
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "unable to authenticate") ||
+		strings.Contains(low, "unexpected message type 51") ||
+		strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "no supported methods remain"):
+		return fmt.Errorf("用户名或密码错误（请点击右侧小眼睛核对密码，留意大小写及首尾多余空格；私钥登录请确认已配置公钥）")
+	case strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "eof") ||
+		strings.Contains(low, "forcibly closed") ||
+		strings.Contains(low, "connection reset"):
+		return fmt.Errorf("已连通工作站 %s 端口，但 SSH 握手无响应（疑似工作站 sshd 服务假死或触发并发限流）：可远程桌面登录工作站执行 Restart-Service sshd 恢复", addr)
+	case strings.Contains(low, "no common algorithm"):
+		return fmt.Errorf("SSH 加密算法协商失败（%s）：请检查工作站 OpenSSH 配置", addr)
+	default:
+		return fmt.Errorf("SSH 握手或认证失败（%s）：%v", addr, err)
+	}
 }
 
 // RunPowerShell pipes a pure-ASCII Base64-encoded UTF-8 PowerShell script over stdin.
